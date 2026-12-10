@@ -192,6 +192,11 @@ async function reconcileMessageAssociations(message) {
 	let previous = [];
 	try {
 		previous = JSON.parse((stored && stored.uploads) || '[]');
+		// damaged-record guard: valid JSON that is not an array (null, {}, 42,
+		// "str") must degrade to no-previous, never throw into the retry queue
+		if (!Array.isArray(previous)) {
+			previous = [];
+		}
 	} catch (e) {
 		previous = [];
 	}
@@ -235,6 +240,13 @@ async function dissociateMessage(message) {
 	let uploads = [];
 	try {
 		uploads = JSON.parse(stored.uploads || '[]');
+		// damaged-record guard: valid JSON that is not an array (null, {}, 42,
+		// "str") must be treated as no-uploads — record still dissociates
+		// (deterministically, not via a detached delete promise), stale zset
+		// entries stay fail-closed, and the caller is never aborted
+		if (!Array.isArray(uploads)) {
+			uploads = [];
+		}
 	} catch (e) {
 		uploads = [];
 	}
@@ -634,6 +646,104 @@ plugin.onMessageDeleted = async function (payload) {
 		await dissociateMessage(message);
 	} catch (e) {
 		winston.error('[attachment-privileges] chat dissociate failed: ' + (e && e.message));
+	}
+};
+
+plugin.onMessagePurged = async function (payload) {
+	// Core ≥4.16.10: Messaging.purgeMessage fires action:messaging.purge
+	// ({ messages }) instead of action:messaging.delete; admin room purge
+	// (Messaging.purgeRooms) fires it once per room with every mid. The
+	// onMessageDeleted exists-check branch above stays as the only purge
+	// signal on cores ≤4.16.9 — the two hooks are disjoint per core version,
+	// so a purge can never dissociate twice.
+	//
+	// Grouped batch instead of per-message dissociateMessage: a purge can
+	// carry thousands of mids, and per-message removeRoomIfUnused would re-scan
+	// the file's remaining mids for every purged message — O(N²) DB work inside
+	// one hook (worst case: a spam flood pasting one image, then the room is
+	// purged). One batched read + one bulk zset remove per file + one
+	// removeRoomIfUnused per (file, room) reaches the identical end state in
+	// O(N). dissociateMessage itself is kept for onMessageDeleted (K=1 path).
+	const messages = (payload && payload.messages) || [];
+	const mids = [];
+	const sources = [];
+	for (const message of messages) {
+		if (message && message.mid) {
+			mids.push(String(message.mid));
+			sources.push(message);
+		}
+	}
+	if (!mids.length) {
+		return;
+	}
+
+	// Phase 1: read every association record in one batched read, then group
+	// the purged mids per file and the referenced rooms per (file, room).
+	let assocs;
+	try {
+		assocs = await db.getObjects(mids.map(mid => `${MESSAGE_ASSOC_KEY}${mid}`));
+	} catch (e) {
+		winston.error('[attachment-privileges] chat purge batch read failed: ' + (e && e.message));
+		return;
+	}
+	const fileMids = new Map(); // filePath -> [mids]
+	const fileRooms = new Map(); // filePath -> Set(roomId)
+	const toDelete = [];
+	mids.forEach((mid, index) => {
+		const stored = assocs[index];
+		if (!stored) {
+			return; // never associated (or already purged): nothing to dissociate
+		}
+		toDelete.push(`${MESSAGE_ASSOC_KEY}${mid}`);
+		// same preference order as dissociateMessage: stored roomId first
+		const roomId = String(stored.roomId || (sources[index] && sources[index].roomId) || '');
+		let uploads = [];
+		try {
+			uploads = JSON.parse(stored.uploads || '[]');
+			// damaged-record guard: valid JSON that is not an array (null, {},
+			// 42, "str") must degrade to no-uploads. Without this, for...of
+			// throws inside this unprotected synchronous grouping loop — BEFORE
+			// deleteAll() — silently aborting the whole batch; a string is worse
+			// still: iterables per-character into garbage file paths.
+			if (!Array.isArray(uploads)) {
+				uploads = [];
+			}
+		} catch (e) {
+			uploads = [];
+		}
+		for (const filePath of uploads) {
+			if (!fileMids.has(filePath)) {
+				fileMids.set(filePath, []);
+				fileRooms.set(filePath, new Set());
+			}
+			fileMids.get(filePath).push(mid);
+			if (roomId) {
+				fileRooms.get(filePath).add(roomId);
+			}
+		}
+	});
+	if (toDelete.length) {
+		try {
+			await db.deleteAll(toDelete);
+		} catch (e) {
+			winston.error('[attachment-privileges] chat purge batch delete failed: ' + (e && e.message));
+			return;
+		}
+	}
+
+	// Phase 2: one bulk remove per file; Phase 3: one removeRoomIfUnused per
+	// (file, room) — the same function the per-message path uses, now called
+	// once, so the remaining-mids scan runs per file instead of per message.
+	for (const [filePath, midsForFile] of fileMids) {
+		try {
+			await db.sortedSetRemove(assocMidsKey(filePath), midsForFile);
+			for (const roomId of fileRooms.get(filePath)) {
+				await removeRoomIfUnused(filePath, roomId);
+			}
+		} catch (e) {
+			// per-file guard: one bad file must not abort the rest of the batch
+			winston.error('[attachment-privileges] chat purge dissociate failed (file ' + filePath + '): ' + (e && e.message));
+		}
 	}
 };
 

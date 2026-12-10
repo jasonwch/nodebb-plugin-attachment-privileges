@@ -9,7 +9,8 @@
     { "hook": "filter:admin.header.build", "method": "addAdminNavigation" },
     { "hook": "action:messaging.save", "method": "onMessageSaved" },
     { "hook": "action:messaging.edit", "method": "onMessageEdited" },
-    { "hook": "action:messaging.delete", "method": "onMessageDeleted" }
+    { "hook": "action:messaging.delete", "method": "onMessageDeleted" },
+    { "hook": "action:messaging.purge", "method": "onMessagePurged" }
   ],
   "staticDirs": {
     "static": "./static"
